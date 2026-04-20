@@ -1,0 +1,299 @@
+# generate_image.py
+# Complete image generation module
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+from urllib import error, request
+
+
+API_BASE_URL = "https://router.huggingface.co/hf-inference/models"
+DEFAULT_MODEL = "black-forest-labs/FLUX.1-schnell"
+DEFAULT_OUTPUT = "output.png"
+DEFAULT_TIMEOUT = 180
+DEFAULT_RETRIES = 3
+
+
+def load_env_file(path: str = ".env") -> None:
+    """Load environment variables from a .env file."""
+    env_path = Path(path)
+    if not env_path.is_file():
+        return
+
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+
+def build_payload_from_values(
+    prompt: str,
+    negative_prompt: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    steps: int | None = None,
+    guidance_scale: float | None = None,
+    seed: int | None = None,
+) -> dict[str, Any]:
+    """Build a payload dictionary for the Hugging Face inference API."""
+    payload: dict[str, Any] = {"inputs": prompt}
+    parameters: dict[str, Any] = {}
+
+    if negative_prompt:
+        parameters["negative_prompt"] = negative_prompt
+    if width:
+        parameters["width"] = width
+    if height:
+        parameters["height"] = height
+    if steps:
+        parameters["num_inference_steps"] = steps
+    if guidance_scale is not None:
+        parameters["guidance_scale"] = guidance_scale
+    if seed is not None:
+        parameters["seed"] = seed
+
+    if parameters:
+        payload["parameters"] = parameters
+
+    return payload
+
+
+def build_payload(args: argparse.Namespace) -> dict[str, Any]:
+    """Build a payload from command-line arguments."""
+    return build_payload_from_values(
+        prompt=args.prompt,
+        negative_prompt=args.negative_prompt,
+        width=args.width,
+        height=args.height,
+        steps=args.steps,
+        guidance_scale=args.guidance_scale,
+        seed=args.seed,
+    )
+
+
+class ApiResponse:
+    """Wrapper for HTTP responses from the Hugging Face API."""
+    def __init__(self, status: int, headers: dict[str, str], body: bytes) -> None:
+        self.status = status
+        self.headers = headers
+        self.body = body
+
+    @property
+    def ok(self) -> bool:
+        return 200 <= self.status < 300
+
+    @property
+    def content_type(self) -> str:
+        return self.headers.get("Content-Type", self.headers.get("content-type", ""))
+
+    def json(self) -> Any:
+        return json.loads(self.body.decode("utf-8"))
+
+
+def post_json(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: int) -> ApiResponse:
+    """Send a POST request with JSON payload to the Hugging Face API."""
+    data = json.dumps(payload).encode("utf-8")
+    request_headers = {
+        "Content-Type": "application/json",
+        **headers,
+    }
+    req = request.Request(url, data=data, headers=request_headers, method="POST")
+
+    try:
+        with request.urlopen(req, timeout=timeout) as response:
+            return ApiResponse(
+                status=response.status,
+                headers=dict(response.headers.items()),
+                body=response.read(),
+            )
+    except error.HTTPError as exc:
+        return ApiResponse(
+            status=exc.code,
+            headers=dict(exc.headers.items()),
+            body=exc.read(),
+        )
+    except error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        raise RuntimeError(f"Network error: {reason}") from exc
+
+
+def generate_image_bytes(
+    model: str,
+    payload: dict[str, Any],
+    timeout: int = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
+) -> tuple[bytes, str]:
+    """Generate an image from a prompt using the Hugging Face inference API.
+    
+    Returns:
+        A tuple of (image_bytes, content_type)
+    """
+    token = os.getenv("HF_TOKEN")
+    if not token:
+        raise RuntimeError(
+            "HF_TOKEN is missing. Add it to your environment or create a .env file from .env.example."
+        )
+
+    url = f"{API_BASE_URL}/{model}"
+    headers = {"Authorization": f"Bearer {token}"}
+    last_error = "Unknown error"
+
+    for attempt in range(1, retries + 1):
+        response = post_json(url, headers=headers, payload=payload, timeout=timeout)
+        content_type = response.content_type.lower()
+
+        if response.ok and content_type.startswith("image/"):
+            return response.body, content_type
+
+        last_error = extract_error(response)
+
+        if response.status in {503, 529} and attempt < retries:
+            retry_after = extract_retry_seconds(response)
+            print(
+                f"Model is warming up or temporarily busy. Retrying in {retry_after}s...",
+                file=sys.stderr,
+            )
+            time.sleep(retry_after)
+            continue
+
+        break
+
+    raise RuntimeError(f"Image generation failed: {last_error}")
+
+
+def extract_error(response: ApiResponse) -> str:
+    """Extract error message from API response."""
+    try:
+        data = response.json()
+    except (ValueError, UnicodeDecodeError):
+        text = response.body.decode("utf-8", errors="replace").strip()
+        return text or f"HTTP {response.status}"
+
+    if isinstance(data, dict):
+        if "error" in data:
+            return str(data["error"])
+        if "message" in data:
+            return str(data["message"])
+
+    return str(data)
+
+
+def extract_retry_seconds(response: ApiResponse) -> int:
+    """Extract retry delay from API response."""
+    try:
+        data = response.json()
+    except (ValueError, UnicodeDecodeError):
+        return 10
+
+    estimated = None
+    if isinstance(data, dict):
+        estimated = data.get("estimated_time")
+
+    if isinstance(estimated, (int, float)) and estimated > 0:
+        return max(1, int(round(estimated)))
+
+    return 10
+
+
+def infer_extension(content_type: str) -> str:
+    """Infer file extension from content type."""
+    content_type = (content_type or "").lower()
+    if "jpeg" in content_type or "jpg" in content_type:
+        return ".jpg"
+    if "webp" in content_type:
+        return ".webp"
+    return ".png"
+
+
+def ensure_output_path(output: str, content_type: str) -> Path:
+    """Ensure output path has correct file extension."""
+    path = Path(output)
+    if path.suffix:
+        return path
+    return path.with_suffix(infer_extension(content_type))
+
+
+def generate_image(args: argparse.Namespace) -> Path:
+    """Generate an image from command-line arguments."""
+    token = os.getenv("HF_TOKEN")
+    if not token:
+        raise RuntimeError(
+            "HF_TOKEN is missing. Add it to your environment or create a .env file from .env.example."
+        )
+
+    url = f"{API_BASE_URL}/{args.model}"
+    headers = {"Authorization": f"Bearer {token}"}
+    payload = build_payload(args)
+
+    last_error = "Unknown error"
+
+    for attempt in range(1, args.retries + 1):
+        response = post_json(url, headers=headers, payload=payload, timeout=args.timeout)
+        content_type = response.content_type.lower()
+
+        if response.ok and content_type.startswith("image/"):
+            output_path = ensure_output_path(args.output, content_type)
+            output_path.write_bytes(response.body)
+            return output_path
+
+        last_error = extract_error(response)
+
+        if response.status in {503, 529} and attempt < args.retries:
+            retry_after = extract_retry_seconds(response)
+            print(
+                f"Model is warming up or temporarily busy. Retrying in {retry_after}s...",
+                file=sys.stderr,
+            )
+            time.sleep(retry_after)
+            continue
+
+        break
+
+    raise RuntimeError(f"Image generation failed: {last_error}")
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse command-line arguments."""
+    parser = argparse.ArgumentParser(
+        description="Generate an image from a text prompt using Hugging Face hf-inference."
+    )
+    parser.add_argument("prompt", help="Text prompt used to generate the image.")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help="Model id on Hugging Face.")
+    parser.add_argument("--output", default=DEFAULT_OUTPUT, help="Output image filename.")
+    parser.add_argument("--negative-prompt", help="Things you do not want in the image.")
+    parser.add_argument("--width", type=int, help="Output width in pixels.")
+    parser.add_argument("--height", type=int, help="Output height in pixels.")
+    parser.add_argument("--steps", type=int, help="Number of inference steps.")
+    parser.add_argument("--guidance-scale", type=float, help="Prompt guidance strength.")
+    parser.add_argument("--seed", type=int, help="Random seed for reproducible output.")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="Request timeout in seconds.")
+    parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES, help="Retries for model warm-up.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    """Main entry point."""
+    load_env_file()
+    args = parse_args()
+
+    try:
+        output_path = generate_image(args)
+    except Exception as exc:  # noqa: BLE001
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    print(f"Image saved to: {output_path.resolve()}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
