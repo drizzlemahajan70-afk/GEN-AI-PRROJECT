@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Text-to-Image Generator</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      margin: 0;
+      min-height: 100vh;
+      background: linear-gradient(180deg, #111827 0%, #1f2937 100%);
+      color: #e5e7eb;
+    }
+
+    .container {
+      max-width: 900px;
+      margin: 0 auto;
+      padding: 2rem;
+    }
+
+    h1 {
+      margin-bottom: 0.5rem;
+      font-size: clamp(2rem, 4vw, 3rem);
+    }
+
+    form {
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 16px;
+      padding: 1.5rem;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.25);
+    }
+
+    label {
+      display: block;
+      margin-top: 1rem;
+      font-weight: 600;
+    }
+
+    input,
+    textarea,
+    select {
+      width: 100%;
+      margin-top: 0.5rem;
+      padding: 0.9rem 1rem;
+      border-radius: 0.9rem;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      background: rgba(255, 255, 255, 0.06);
+      color: #f9fafb;
+      font-size: 1rem;
+    }
+
+    textarea {
+      min-height: 150px;
+      resize: vertical;
+    }
+
+    button {
+      margin-top: 1.5rem;
+      padding: 1rem 1.5rem;
+      font-size: 1rem;
+      border: none;
+      border-radius: 999px;
+      color: #111827;
+      background: #fbbf24;
+      cursor: pointer;
+      transition: background 0.2s ease;
+    }
+
+    button:hover {
+      background: #f59e0b;
+    }
+
+    .status {
+      margin-top: 1rem;
+      min-height: 1.5rem;
+      color: #d1d5db;
+    }
+
+    .preview {
+      margin-top: 2rem;
+      text-align: center;
+    }
+
+    img {
+      max-width: 100%;
+      border-radius: 1rem;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.3);
+    }
+
+    .hint {
+      margin-top: 1rem;
+      color: #9ca3af;
+      font-size: 0.95rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Text-to-Image Generator</h1>
+    <p class="hint">Enter a prompt and generate an image using the Hugging Face inference router.</p>
+
+    <form id="prompt-form">
+      <label for="prompt">Prompt</label>
+      <textarea id="prompt" name="prompt" placeholder="A scenic mountain lake at sunrise, fantasy style"></textarea>
+
+      <label for="model">Model</label>
+      <input id="model" name="model" value="black-forest-labs/FLUX.1-schnell" />
+
+      <label for="negative_prompt">Negative Prompt</label>
+      <input id="negative_prompt" name="negative_prompt" placeholder="blurry, low quality, distorted" />
+
+      <div style="display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));">
+        <label>
+          Width
+          <input id="width" name="width" type="number" min="16" max="2048" placeholder="512" />
+        </label>
+        <label>
+          Height
+          <input id="height" name="height" type="number" min="16" max="2048" placeholder="512" />
+        </label>
+        <label>
+          Steps
+          <input id="steps" name="steps" type="number" min="1" max="100" placeholder="20" />
+        </label>
+        <label>
+          Guidance Scale
+          <input id="guidance_scale" name="guidance_scale" type="number" step="0.1" min="0" max="20" placeholder="7.5" />
+        </label>
+        <label>
+          Seed
+          <input id="seed" name="seed" type="number" placeholder="42" />
+        </label>
+      </div>
+
+      <button type="submit">Generate Image</button>
+      <div class="status" id="status"></div>
+    </form>
+
+    <div class="preview" id="preview" hidden>
+      <h2>Generated Image</h2>
+      <img id="generated-image" alt="Generated image preview" />
+    </div>
+  </div>
+
+  <script>
+    const form = document.getElementById("prompt-form");
+    const status = document.getElementById("status");
+    const preview = document.getElementById("preview");
+    const generatedImage = document.getElementById("generated-image");
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const data = {
+        prompt: form.prompt.value.trim(),
+        model: form.model.value.trim(),
+        negative_prompt: form.negative_prompt.value.trim(),
+        width: form.width.value ? Number(form.width.value) : undefined,
+        height: form.height.value ? Number(form.height.value) : undefined,
+        steps: form.steps.value ? Number(form.steps.value) : undefined,
+        guidance_scale: form.guidance_scale.value ? Number(form.guidance_scale.value) : undefined,
+        seed: form.seed.value ? Number(form.seed.value) : undefined,
+      };
+
+      if (!data.prompt) {
+        status.textContent = "Please enter a prompt.";
+        return;
+      }
+
+      status.textContent = "Generating image... this may take a few seconds.";
+      preview.hidden = true;
+      generatedImage.src = "";
+
+      try {
+        const response = await fetch("/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(data),
+        });
+
+        const result = await response.json();
+        if (!response.ok) {
+          throw new Error(result.error || "Image generation failed.");
+        }
+
+        generatedImage.src = result.image;
+        preview.hidden = false;
+        status.textContent = "Image generated successfully.";
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+  </script>
+</body>
+</html>
